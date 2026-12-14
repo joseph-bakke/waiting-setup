@@ -1,9 +1,66 @@
 #!/bin/zsh -f
-# Run a trusted GitHub repository's Setup.command on macOS.
-# Usage: ./install.sh owner/repository
+# Run ./install.sh owner/repository on a Mac.
+# Only use a repository you trust. Its Setup.command runs as your user.
 
-# A new Mac may need GitHub CLI just to sign in and fetch the installer.
-# Keep this copy in the temporary directory and print its executable path.
+main() {
+  local repo=${1:-}
+  local repo_pattern='^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$'
+  if [[ $OSTYPE != darwin* || $# != 1 || ! $repo =~ $repo_pattern ]]; then
+    print -u2 'Run this in Terminal on a Mac with one GitHub owner/repository.'
+    return 1
+  fi
+
+  print "Preparing $repo…"
+  local workdir gh
+  workdir=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/mac-setup.XXXXXXXX") || return 1
+  local installer="$workdir/Setup.command"
+
+  {
+    gh=$(github_cli_path "$workdir") || return 1
+    sign_in "$gh" || return 1
+    download_installer "$gh" "$repo" "$installer" || return 1
+    /bin/zsh -f "$installer"
+  } always {
+    /bin/rm -rf -- "$workdir"
+  }
+}
+
+# Use the existing GitHub CLI, or download a temporary copy for this run.
+github_cli_path() {
+  local directory=$1
+  local PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+  command -v gh || download_github_cli "$directory"
+}
+
+sign_in() {
+  local gh=$1
+  if "$gh" auth status --hostname github.com >/dev/null 2>&1; then
+    return 0
+  fi
+
+  print 'Sign in with the GitHub account invited to this project.'
+  "$gh" auth login --hostname github.com --web --git-protocol https
+}
+
+download_installer() {
+  local gh=$1 repo=$2 installer=$3
+  local endpoint="repos/$repo/contents/Setup.command"
+
+  if ! "$gh" api --hostname github.com \
+      -H 'Accept: application/vnd.github.raw+json' "$endpoint" >"$installer"; then
+    print -u2 "Could not download Setup.command from $repo."
+    print -u2 'Check your account, invitation and the default branch.'
+    return 1
+  fi
+
+  # Parse the whole script before running any of it.
+  if [[ ! -s $installer ]] || ! /bin/zsh -fn "$installer"; then
+    print -u2 'The project installer is empty or invalid. Stopping.'
+    return 1
+  fi
+}
+
+# Keep stdout for the executable path. Progress goes to the terminal on stderr.
 download_github_cli() {
   local directory=$1 version=2.88.1
   local arch checksum
@@ -23,64 +80,21 @@ download_github_cli() {
   esac
 
   local release="gh_${version}_macOS_$arch"
+  local url="https://github.com/cli/cli/releases/download/v$version/$release.zip"
   local archive="$directory/gh.zip"
+
   print -u2 'Downloading GitHub CLI for sign-in…'
-  /usr/bin/curl -qfsSL --retry 2 --proto '=https' -o "$archive" \
-    "https://github.com/cli/cli/releases/download/v$version/$release.zip" || return 1
-  if [[ $(/usr/bin/shasum -a 256 "$archive") != "$checksum "* ]]; then
+  /usr/bin/curl -qfsSL --retry 2 --proto '=https' -o "$archive" "$url" || return 1
+
+  local digest
+  digest=$(/usr/bin/shasum -a 256 "$archive") || return 1
+  if [[ ${digest%% *} != "$checksum" ]]; then
     print -u2 'GitHub CLI download failed verification. Stopping.'
     return 1
   fi
+
   /usr/bin/ditto -x -k "$archive" "$directory" || return 1
   print -r -- "$directory/$release/bin/gh"
-}
-
-sign_in() {
-  local cli=$1
-  if ! "$cli" auth status --hostname github.com >/dev/null 2>&1; then
-    print 'Sign in with the GitHub account invited to this project.'
-    "$cli" auth login --hostname github.com --web --git-protocol https
-  fi
-}
-
-fetch_installer() {
-  local cli=$1 repo=$2 installer=$3
-  if ! "$cli" api --hostname github.com -H 'Accept: application/vnd.github.raw+json' \
-      "repos/$repo/contents/Setup.command" >"$installer"; then
-    print -ru2 -- "Could not download Setup.command from $repo. Check your account, invitation and the default branch."
-    return 1
-  fi
-  if [[ ! -s $installer ]] || ! /bin/zsh -fn "$installer"; then
-    print -u2 'The project installer is empty or invalid. Stopping.'
-    return 1
-  fi
-}
-
-main() {
-  emulate -L zsh
-  setopt NO_UNSET PIPE_FAIL
-  if [[ $OSTYPE != darwin* || $# != 1 || ! $1 =~ '^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$' ]]; then
-    print -u2 'Run this in Terminal on a Mac with one GitHub owner/repository.'
-    return 1
-  fi
-
-  local repo=$1 workdir
-  print -r -- "Preparing $repo…"
-  workdir=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/mac-setup.XXXXXXXX") || return 1
-  {
-    local -x PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
-    local cli=${commands[gh]:-}
-    if [[ -z $cli ]]; then
-      cli=$(download_github_cli "$workdir") || return 1
-    fi
-
-    local installer="$workdir/Setup.command"
-    sign_in "$cli" || return 1
-    fetch_installer "$cli" "$repo" "$installer" || return 1
-    /bin/zsh -f "$installer"
-  } always {
-    /bin/rm -rf -- "$workdir"
-  }
 }
 
 # Piped scripts read from stdin. Give sign-in and setup the keyboard instead.
